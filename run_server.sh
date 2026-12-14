@@ -928,48 +928,76 @@ run_with_spinner() {
   return "$status"
 }
 
-wait_for_server_ready() {
+monitor_server_readiness() {
   local started_at
-  local key=''
-  local frame=0
-  local wait_started=$SECONDS
-  local now
-  local next_check=0
   local logs
 
   started_at=$(docker inspect --format '{{.State.StartedAt}}' "$CONTAINER_NAME") ||
+    return 2
+
+  while true; do
+    logs=$(docker logs --since "$started_at" "$CONTAINER_NAME" 2>&1)
+    if grep -Eq "$READY_PATTERN" <<<"$logs"; then
+      return 0
+    fi
+    if [[ $(docker inspect --format '{{.State.Running}}' "$CONTAINER_NAME") != true ]]; then
+      return 1
+    fi
+    if [[ -n $logs ]]; then
+      printf '%s\n' "${logs##*$'\n'}"
+    fi
+    sleep "$READY_CHECK_INTERVAL"
+  done
+}
+
+wait_for_server_ready() {
+  local key=''
+  local frame=0
+  local wait_started=$SECONDS
+  local status=0
+  local latest_log
+  local shown_log=''
+
+  if ! ACTIVE_OUTPUT_FILE=$(mktemp); then
+    printf '임시 출력 파일을 만들 수 없습니다.\n' >&2
     return 1
+  fi
 
   ui_operation_screen 'WAITING FOR SERVER' '서버가 준비될 때까지 상태를 확인합니다'
   printf '\033[%d;1H%b  LATEST LOG%b' "$UI_LOG_ROW" "$UI_DIM" "$UI_RESET"
+  monitor_server_readiness >"$ACTIVE_OUTPUT_FILE" &
+  ACTIVE_CHILD_PID=$!
 
-  while true; do
-    now=$((SECONDS - wait_started))
-    ui_operation_update "${SPINNER_FRAMES[$frame]}  서버 준비 확인 중 · ${now}초 경과"
+  while kill -0 "$ACTIVE_CHILD_PID" 2>/dev/null; do
+    ui_operation_update "${SPINNER_FRAMES[$frame]}  서버 준비 확인 중 · $((SECONDS - wait_started))초 경과"
     frame=$(((frame + 1) % ${#SPINNER_FRAMES[@]}))
 
+    if ((UI_LOG_ROW + 1 < UI_ROWS)) && [[ -s $ACTIVE_OUTPUT_FILE ]]; then
+      latest_log=$(tail -n 1 "$ACTIVE_OUTPUT_FILE")
+      if [[ $latest_log != "$shown_log" ]]; then
+        printf '\033[%d;1H\033[2K  ' "$((UI_LOG_ROW + 1))"
+        ui_trim "$latest_log" "$((UI_COLS - 4))"
+        shown_log=$latest_log
+      fi
+    fi
+
     if IFS= read -rsn1 -t "$SPINNER_INTERVAL" key && [[ $key == q ]]; then
+      cleanup_active_child
       ui_operation_update '서버 준비 감시를 종료하고 메인 메뉴로 돌아갑니다'
       return 130
     fi
-
-    if ((now >= next_check)); then
-      logs=$(docker logs --since "$started_at" "$CONTAINER_NAME" 2>&1)
-      if grep -Eq "$READY_PATTERN" <<<"$logs"; then
-        ui_operation_update '✓ 새티스팩토리 서버가 준비되었습니다'
-        return 0
-      fi
-      if [[ $(docker inspect --format '{{.State.Running}}' "$CONTAINER_NAME") != true ]]; then
-        ui_operation_update '✕ 새티스팩토리 서버 컨테이너가 중지되었습니다'
-        return 1
-      fi
-      if ((UI_LOG_ROW + 1 < UI_ROWS)) && [[ -n $logs ]]; then
-        printf '\033[%d;1H\033[2K  ' "$((UI_LOG_ROW + 1))"
-        ui_trim "${logs##*$'\n'}" "$((UI_COLS - 4))"
-      fi
-      next_check=$((now + READY_CHECK_INTERVAL))
-    fi
   done
+
+  wait "$ACTIVE_CHILD_PID" || status=$?
+  ACTIVE_CHILD_PID=''
+  cleanup_active_child
+
+  case "$status" in
+    0) ui_operation_update '✓ 새티스팩토리 서버가 준비되었습니다' ;;
+    1) ui_operation_update '✕ 새티스팩토리 서버 컨테이너가 중지되었습니다' ;;
+    *) ui_operation_update '✕ 서버 시작 시간을 확인하지 못했습니다' ;;
+  esac
+  return "$status"
 }
 
 show_live_logs() {
