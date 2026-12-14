@@ -5,6 +5,7 @@ if [ -z "${BASH_VERSION:-}" ]; then
 fi
 
 COMPOSE_FILE=${COMPOSE_FILE:-docker-compose.yml}
+SERVER_LOG_FILE="$(dirname "${BASH_SOURCE[0]}")/server.log"
 IMAGE=''
 CONTAINER_NAME=''
 IMAGE_EXISTS=false
@@ -841,6 +842,7 @@ run_with_spinner() {
   local frame=0
   local status
   local max_output_lines
+  local logged_command=''
 
   if ! ACTIVE_OUTPUT_FILE=$(mktemp); then
     printf '임시 출력 파일을 만들 수 없습니다.\n' >&2
@@ -848,6 +850,12 @@ run_with_spinner() {
   fi
   output_file=$ACTIVE_OUTPUT_FILE
   ui_operation_screen 'COMMAND IN PROGRESS' "$label"
+  case "$*" in
+    'docker compose start'|'docker compose stop'|'docker compose restart')
+      logged_command="$*"
+      printf '[%s] [EXEC] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$logged_command" >>"$SERVER_LOG_FILE"
+      ;;
+  esac
   "$@" >"$output_file" 2>&1 &
   ACTIVE_CHILD_PID=$!
   child_pid=$ACTIVE_CHILD_PID
@@ -857,6 +865,9 @@ run_with_spinner() {
     frame=$(((frame + 1) % ${#SPINNER_FRAMES[@]}))
     if IFS= read -rsn1 -t "$SPINNER_INTERVAL" key && [[ $key == q ]]; then
       cleanup_active_child
+      if [[ -n $logged_command ]]; then
+        printf '[%s] [CANCELLED] %s\n\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$logged_command" >>"$SERVER_LOG_FILE"
+      fi
       ui_operation_update '작업 화면을 종료하고 메인 메뉴로 돌아갑니다'
       return 130
     fi
@@ -868,6 +879,12 @@ run_with_spinner() {
     status=$?
   fi
   ACTIVE_CHILD_PID=''
+  if [[ -n $logged_command ]]; then
+    {
+      cat "$output_file"
+      printf '[%s] [EXIT=%s] %s\n\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$status" "$logged_command"
+    } >>"$SERVER_LOG_FILE"
+  fi
   if [[ $status -ne 0 ]]; then
     ui_operation_update "✕ Docker 명령이 실패했습니다 (종료 코드: $status)"
     printf '\033[%d;1H%b  COMMAND OUTPUT%b\n' "$UI_LOG_ROW" "$UI_DIM" "$UI_RESET"
