@@ -31,7 +31,6 @@ SELECTED_ACTION=''
 MENU_NOTICE=''
 SPINNER_INTERVAL=0.1
 READY_CHECK_INTERVAL=1
-STATUS_LOG_INTERVAL=30
 READY_PATTERN="Server API listening on '?0[.]0[.]0[.]0:7777([^0-9]|$)"
 SPINNER_FRAMES=('|' '/' '─' '\')
 ORIGINAL_STTY=''
@@ -306,6 +305,19 @@ ui_operation_update() {
   local message=$1
 
   printf '\033[%d;1H\033[2K  %b%s%b' "$UI_OPERATION_ROW" "$UI_AMBER" "$message" "$UI_RESET"
+}
+
+ui_operation_output() {
+  local output=$1
+  local row=$UI_LOG_ROW
+  local line
+
+  printf '\033[%d;1H\033[2K%b  COMMAND OUTPUT%b' "$row" "$UI_DIM" "$UI_RESET"
+  while IFS= read -r line; do
+    row=$((row + 1))
+    printf '\033[%d;1H\033[2K  ' "$row"
+    ui_trim "${line%$'\r'}" "$((UI_COLS - 4))"
+  done <<<"$output"
 }
 
 ui_prompt_screen() {
@@ -701,6 +713,11 @@ show_delete_menu() {
   done
 }
 
+start_server() {
+  run_with_spinner '컨테이너 시작 중' docker compose start || return $?
+  wait_for_server_ready
+}
+
 execute_action() {
   local action=$1
   local status
@@ -719,7 +736,7 @@ execute_action() {
       pause_for_key
       ;;
     start)
-      if run_with_spinner '컨테이너 시작 중' docker compose start; then
+      if start_server; then
         status=0
       else
         status=$?
@@ -788,7 +805,6 @@ run_initial_audit() {
         return 0
       fi
 
-      SECONDS=0
       if wait_for_server_ready; then
         status=0
       else
@@ -811,7 +827,6 @@ run_initial_audit() {
         return 0
       fi
 
-      SECONDS=0
       if wait_for_server_ready; then
         status=0
       else
@@ -824,7 +839,7 @@ run_initial_audit() {
 
   if [[ $CONTAINER_RUNNING == false ]] &&
     prompt_yes_no '컨테이너가 중지되어 있습니다. 시작하시겠습니까? (y/n)'; then
-    if run_with_spinner '컨테이너 시작 중' docker compose start; then
+    if start_server; then
       status=0
     else
       status=$?
@@ -841,8 +856,11 @@ run_with_spinner() {
   local key=''
   local frame=0
   local status
+  local command_started=$SECONDS
   local max_output_lines
   local logged_command=''
+  local output
+  local shown_output=''
 
   if ! ACTIVE_OUTPUT_FILE=$(mktemp); then
     printf '임시 출력 파일을 만들 수 없습니다.\n' >&2
@@ -850,6 +868,7 @@ run_with_spinner() {
   fi
   output_file=$ACTIVE_OUTPUT_FILE
   ui_operation_screen 'COMMAND IN PROGRESS' "$label"
+  max_output_lines=$((UI_ROWS - UI_LOG_ROW - 2))
   case "$*" in
     'docker compose start'|'docker compose stop'|'docker compose restart')
       logged_command="$*"
@@ -861,7 +880,14 @@ run_with_spinner() {
   child_pid=$ACTIVE_CHILD_PID
 
   while kill -0 "$child_pid" 2>/dev/null; do
-    ui_operation_update "${SPINNER_FRAMES[$frame]}  $label"
+    ui_operation_update "${SPINNER_FRAMES[$frame]}  $label · $((SECONDS - command_started))초 경과"
+    if [[ -n $logged_command && -s $output_file ]] && ((max_output_lines > 0)); then
+      output=$(tail -n 1 "$output_file")
+      if [[ $output != "$shown_output" ]]; then
+        ui_operation_output "$output"
+        shown_output=$output
+      fi
+    fi
     frame=$(((frame + 1) % ${#SPINNER_FRAMES[@]}))
     if IFS= read -rsn1 -t "$SPINNER_INTERVAL" key && [[ $key == q ]]; then
       cleanup_active_child
@@ -887,12 +913,15 @@ run_with_spinner() {
   fi
   if [[ $status -ne 0 ]]; then
     ui_operation_update "✕ Docker 명령이 실패했습니다 (종료 코드: $status)"
-    printf '\033[%d;1H%b  COMMAND OUTPUT%b\n' "$UI_LOG_ROW" "$UI_DIM" "$UI_RESET"
-    max_output_lines=$((UI_ROWS - UI_LOG_ROW - 2))
-    ((max_output_lines > 0)) || max_output_lines=1
-    sed -n "1,${max_output_lines}p" "$output_file"
   else
-    ui_operation_update "✓ $label 완료"
+    ui_operation_update "✓ ${label% 중} 완료"
+  fi
+  if [[ -s $output_file ]] && ((max_output_lines > 0)); then
+    if [[ -n $logged_command ]]; then
+      ui_operation_output "$(tail -n "$max_output_lines" "$output_file")"
+    elif [[ $status -ne 0 ]]; then
+      ui_operation_output "$(head -n "$max_output_lines" "$output_file")"
+    fi
   fi
   rm -f -- "$output_file"
   ACTIVE_OUTPUT_FILE=''
@@ -903,9 +932,9 @@ wait_for_server_ready() {
   local started_at
   local key=''
   local frame=0
+  local wait_started=$SECONDS
   local now
   local next_check=0
-  local next_status=$STATUS_LOG_INTERVAL
   local logs
 
   started_at=$(docker inspect --format '{{.State.StartedAt}}' "$CONTAINER_NAME") ||
@@ -915,8 +944,8 @@ wait_for_server_ready() {
   printf '\033[%d;1H%b  LATEST LOG%b' "$UI_LOG_ROW" "$UI_DIM" "$UI_RESET"
 
   while true; do
-    now=$SECONDS
-    ui_operation_update "${SPINNER_FRAMES[$frame]}  서버 준비 중"
+    now=$((SECONDS - wait_started))
+    ui_operation_update "${SPINNER_FRAMES[$frame]}  서버 준비 확인 중 · ${now}초 경과"
     frame=$(((frame + 1) % ${#SPINNER_FRAMES[@]}))
 
     if IFS= read -rsn1 -t "$SPINNER_INTERVAL" key && [[ $key == q ]]; then
@@ -934,13 +963,11 @@ wait_for_server_ready() {
         ui_operation_update '✕ 새티스팩토리 서버 컨테이너가 중지되었습니다'
         return 1
       fi
+      if ((UI_LOG_ROW + 1 < UI_ROWS)) && [[ -n $logs ]]; then
+        printf '\033[%d;1H\033[2K  ' "$((UI_LOG_ROW + 1))"
+        ui_trim "${logs##*$'\n'}" "$((UI_COLS - 4))"
+      fi
       next_check=$((now + READY_CHECK_INTERVAL))
-    fi
-
-    if ((now >= next_status)); then
-      printf '\033[%d;1H\033[2K  ' "$((UI_LOG_ROW + 1))"
-      ui_trim "$(docker logs --tail 1 "$CONTAINER_NAME" 2>&1)" $((UI_COLS - 4))
-      next_status=$((now + STATUS_LOG_INTERVAL))
     fi
   done
 }
